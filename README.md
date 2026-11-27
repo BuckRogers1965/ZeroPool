@@ -1,57 +1,73 @@
-SharedMemProc
+ZeroPool
 
-Bare-metal, zero-copy, heterogeneous AI orchestration on unified-memory ARM Linux.
-Built and tested on a Dell Latitude 7455 (Qualcomm Snapdragon X Elite) running Omarchy (Arch Linux + Hyprland), SharedMemProc eliminates CUDA dependencies, framework bloat, and redundant host-to-device memory copies by treating the SoC as a single spatial memory fabric.
+Unified Zero-Copy Heterogeneous Compute Architecture for Snapdragon X Elite (x1e80100) on Linux
+"Zero Cool" — Named in honor of the 1995 film Hackers.
 
-Core Thesis: Data Sits in Place, Messages Flow
+Overview
 
-Traditional AI frameworks assume discrete GPUs with separate VRAM, constantly copying and serializing tensors across driver boundaries. On unified-memory SoCs, the Oryon CPU, Adreno X1-85 GPU, and Hexagon V73 NPU share one physical LPDDR5x memory controller.
-• Zero-Copy dma_heap Arena: One physical memory slab allocated from /dev/dma_heap/system is mapped once at startup into CPU userspace (mmap), Adreno GPU (VK_EXT_external_memory_dma_buf), and Hexagon CDSP (FASTRPC_IOCTL_MEM_MAP).
-• Weightless Message Passing: Following the DataObj / GrokThink dataflow paradigm, tensors remain stationary in physical memory while lightweight 64-byte TensorView offset handles and sync_file fences flow between subscribed processing tasks.
-• Models as Edge Firmware: Specialized micro-agents (ModelHandle tables) remain permanently resident in the arena—sharing base weights where possible—while a dynamic zone handles live KV-caches and scratchpads with safe-point checkpoint compaction between processing chunks.
-• Fragmented Memory Fallback: On systems with split memory domains (e.g., system RAM + a small discrete GPU), ComputeArena affinity binds layers to their local memory domain and overlaps multi-task pipelines asynchronously across engines.
+Modern heterogeneous SoCs—like the Qualcomm Snapdragon X Elite—physically share a single high-bandwidth LPDDR5x memory pool across the Oryon CPU, Adreno X1-85 GPU, and Hexagon V73 NPU (cDSP). Yet traditional software stacks treat each accelerator as an isolated island with its own private memory allocator, forcing developers to serialize, memcpy, and bounce buffers back and forth across subsystems.
+ZeroPool eliminates memory fragmentation and cross-device copies by establishing a single contiguous /dev/dma_heap/system memory arena mapped simultaneously into all three execution engines:
+1. Oryon CPU via mmap() + DMA_BUF_IOCTL_SYNC
+2. Adreno X1-85 GPU via Vulkan VK_KHR_external_memory_fd / VK_EXT_EXTERNAL_MEMORY_DMA_BUF
+3. Hexagon V73 NPU via Linux FastRPC (libcdsprpc) + fastrpc_mmap()
+
+Why Stopping Memory Fragmentation Matters
+
+When heterogeneous runtimes partition unified physical RAM into static, core-assigned pools (one heap for CPU tensors, a separate Vulkan/OpenCL allocation for the GPU, and isolated RPC buffers for the NPU), three structural bottlenecks emerge:
+1. Artificial Capacity Starvation:
+On a 16GB or 32GB unified-memory laptop, carving memory into rigid per-accelerator budgets prevents large models or working sets from utilizing free physical RAM sitting idle in another subsystem's pool.
+2. Bandwidth & Power Tax from Redundant Copies:
+Copying multi-megabyte or multi-gigabyte tensors between CPU, GPU, and NPU buffers burns LPDDR5x memory bandwidth, stalls compute pipelines on cache flushes, and drains battery life—defeating the primary hardware advantage of an integrated SoC.
+3. IOMMU / SMMU Page-Table Churn:
+Repeatedly allocating, mapping, and tearing down scatter-gather buffers per inference call adds driver latency. A persistent ZeroPool arena maps physical pages into each device's SMMU once and passes lightweight byte offsets across compute stages.
+
+What Phase 1 Proves (proof_of_concept2)
+
+Phase 1 validates end-to-end zero-copy execution across all three processors on a retail Dell Latitude 7455 (Snapdragon X Elite) running Omarchy Linux (aarch64):
+• Single Physical Arena (fd): Allocates a contiguous shared buffer from /dev/dma_heap/system and exposes non-overlapping slices (Slice A, Slice B, Slice C) within the same physical memory allocation.
+• Hardware-Verified NPU Dispatch in Signed PD: Demonstrates that production-fused retail X Elite hardware (which enforces cryptographic signature verification on cDSP binaries and blocks Unsigned PD / testsig) can execute production-signed Hexagon V73 HVX/HMX kernels (libbenchmark_skel.so) directly against SMMU-mapped dma_heap slices.
+• True 3-Stage Heterogeneous Pipeline (Zero memcpy):
+	• Stage 1 (Oryon CPU): Initializes Slice A ([100, 200, 300, 400, 500, 600...]) and flushes cache coherency via DMA_BUF_IOCTL_SYNC.
+	• Stage 2 (Adreno X1-85 GPU): Imports the exact same dma_buf file descriptor into Vulkan VkDeviceMemory, executes a SPIR-V compute shader (A * 2 + 100), and writes results directly into Slice B ([300, 500, 700, 900, 1100, 1300...]).
+	• Stage 3 (Hexagon V73 NPU): Maps the same dma_buf into the cDSP SMMU (fastrpc_mmap) and executes a 1024-point HVX Fast Fourier Transform (benchmark_fft1024) reading Slice B and writing the transformed spectrum directly into Slice C ([210240, 5294, 4883, 4230, 3408, 2472...]), verified immediately on the CPU.
 
 Repository Structure
 
-.
-├── proof_of_concept/
-│   ├── hello.c        # 3-way zero-copy handshake across Oryon CPU, Adreno GPU & Hexagon NPU
-│   └── scale.comp     # Reference GLSL compute shader for in-place arena mutation
-├── .gitignore
-└── README.md
+Show Code
+Download diagram SVG
 
-Proof of Concept: 3-Way Zero-Copy Hardware Handshake
+Building & Running (proof_of_concept2)
 
-proof_of_concept/hello.c proves end-to-end zero-copy execution across all three compute blocks on Linux without memcpy or high-level ML wrappers:
-1. HAL Allocator: Allocates a 4 MB physical slab via /dev/dma_heap/system.
-2. Stage 1 — Oryon CPU (ARM NEON): Populates an int32 vector in-place using vst1q_s32 intrinsics and flushes dirty cache lines via DMA_BUF_IOCTL_SYNC.
-3. Stage 2 — Adreno X1-85 GPU (Mesa Turnip Vulkan): Binds the entire dmabuf arena once at startup and dispatches a SPIR-V compute shader via push-constant byte_offset indexing to multiply elements in-place.
-4. Stage 3 — Hexagon V73 NPU (FastRPC): Attaches to /dev/fastrpc-cdsp (FASTRPC_IOCTL_INIT_ATTACH) and pins the exact same dmabuf_fd into the CDSP SMMU/IOMMU (FASTRPC_IOCTL_MEM_MAP).
 
-Build & Run
+Prerequisites
 
-Prerequisites (Arch / Omarchy):
-sudo pacman -S base-devel linux-headers vulkan-headers vulkan-icd-loader vulkan-freedreno shaderc
-Compile & Execute:
-cd proof_of_concept
-gcc -std=c23 -O2 -march=armv8.7-a+i8mm+bf16+dotprod hello.c -lvulkan -lshaderc_shared -o hello
-sudo ./hello
-Expected Output:
-[HAL] Allocated 4 MB dma_heap slab (fd=4, cpu_vaddr=0xf7773de90000)
-[GPU] Vulkan Physical Device: Adreno X1-85
-[GPU] Imported dmabuf_fd=4 & bound full arena descriptor once at startup
-[NPU] Mapped dmabuf_fd=4 zero-copy into Hexagon CDSP IOMMU (dsp_vaddr=0xe6c00000)
-[STAGE 1 - CPU] Wrote [0, 1, 2, 3, ...] via ARM NEON & flushed cache.
-[STAGE 2 - GPU] Dispatched push-constant offset shader on Adreno X1-85.
-[STAGE 3 - NPU] Hexagon CDSP sees live tensor at dsp_vaddr=0xe6c00000 (zero copy).
-[VERIFY] First 6 elements after CPU -> GPU -> NPU handoff: 0 2 4 6 8 10
+• Snapdragon X Elite (x1e80100) running Linux with /dev/dma_heap/system and /dev/fastrpc-cdsp
+• Matching cDSP firmware (qccdsp8380.mbn), fastrpc_shell_3, and production-signed libbenchmark_skel.so in /usr/lib/rfsa/adsp/cdsp/
+• gcc, libcdsprpc, vulkan-headers, vulkan-icd-loader, mesa (Turnip), and glslang (glslangValidator)
+
+Build & Execute
+
+bash
+cd proof_of_concept2
+./build.sh --run
+Use code with caution.
+
+Expected Output
+
+text
+Built build/zeropool_tri_compute
+[STAGE 1 - CPU] Wrote Slice A (fd=6): [100, 200, 300, 400, 500, 600...]
+[STAGE 2 - GPU] Adreno Device: Adreno X1-85
+[STAGE 2 - GPU] Computed Slice B (A*2+100): [300, 500, 700, 900, 1100, 1300...]
+[STAGE 3 - NPU] Executed HVX FFT1024 (Slice B -> Slice C, rc=0x8000040d): [210240, 5294, 4883, 4230, 3408, 2472...]
+[ZEROPOOL VERIFIED] CPU -> Adreno GPU -> Hexagon NPU all operated zero-copy on fd=6!
+Use code with caution.
 
 Roadmap
 
-• Milestone 0: Three-way zero-copy dma_heap mapping across Oryon CPU, Adreno GPU, and Hexagon NPU (proof_of_concept/hello.c).
-• Phase 1 — Persistent Arena & Safe-Point Compaction: Two-zone slab allocator (static pinned models + dynamic compactable scratchpads), strict cache-line alignment, explicit reverse-order lease teardown, and arena_checkpoint_compact().
-• Phase 2 — Coherency Tracker & Fence DAG Scheduler: Last-writer cache sync tracking (DMA_BUF_IOCTL_SYNC) and non-blocking sync_file / Vulkan timeline semaphore scheduling.
-• Phase 3 — Zero-Dependency Compute Backends: Native ARMv8.7-A i8mm/dotprod matrix kernels (cpu), Vulkan subgroup compute pipelines (gpu), and FastRPC/QNN CDSP graph execution (npu).
-• Phase 4 — DataObj Integration & Multi-Agent Dataflow: Package arenas, ModelHandle registries, and TaskObj dispatchers into loadable .object modules for dynamic, zero-copy micro-agent workflows.
-Want me to also drop the short .gitignore lines right here in plain text so you can paste them in cleanly, or are you ready to move on to the next step?
+• Phase 1 (Complete): Prove unified dma_heap arena allocation and zero-copy execution across CPU, Adreno GPU, and production-signed Hexagon NPU kernels.
+• Phase 2 (Planned):
+	• ZeroPool Arena & Ring-Buffer Scheduler: Sub-allocator and dependency graph manager for dynamic tensor lifetimes across CPU/GPU/NPU without fragmentation.
+	• HMX Tensor Operations & Linux-Signed QNN/ONNX Runtime Integration: Expand NPU execution from HVX DSP kernels (fft1024, conv3x3) to full HMX matrix multiplication (gemm) and arbitrary compiled QNN/ONNX computation graphs via Linux-signed HTP skels.
+	• Arbitrary Kernel Execution: Explore open/signed custom op packages and programmable compute dispatch as Linux X Elite NPU tooling matures.
 

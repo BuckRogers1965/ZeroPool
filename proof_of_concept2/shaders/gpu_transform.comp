@@ -1,0 +1,9 @@
+#version 450
+layout(local_size_x = 64) in;
+layout(std430, binding = 0) buffer Arena { int data[]; };
+void main() {
+uint idx = gl_GlobalInvocationID.x;
+if (idx < 1024u) {
+data[1024u + idx] = data[idx] * 2 + 100;
+}
+}
