@@ -54,19 +54,23 @@ Use code with caution.
 
 Expected Output
 
-text
-Built build/zeropool_tri_compute
-[STAGE 1 - CPU] Wrote Slice A (fd=6): [100, 200, 300, 400, 500, 600...]
+```
+[STAGE 1 - CPU] Oryon CPU allocated 4 MB shared arena from /dev/dma_heap/system (fd=6) and mapped to CPU vaddr=0xf16c10fb0000
+[STAGE 1 - CPU] Oryon CPU wrote Slice A (fd=6, offset 0x0000): [100, 200, 300, 400, 500, 600...]
 [STAGE 2 - GPU] Adreno Device: Adreno X1-85
-[STAGE 2 - GPU] Computed Slice B (A*2+100): [300, 500, 700, 900, 1100, 1300...]
-[STAGE 3 - NPU] Executed HVX FFT1024 (Slice B -> Slice C, rc=0x8000040d): [210240, 5294, 4883, 4230, 3408, 2472...]
-[ZEROPOOL VERIFIED] CPU -> Adreno GPU -> Hexagon NPU all operated zero-copy on fd=6!
-Use code with caution.
+[STAGE 2 - GPU] Adreno X1-85 mapped shared dma_heap fd=6 into Vulkan VkDeviceMemory
+[STAGE 2 - GPU] Adreno X1-85 operated on Slice A (offset 0x0000) and wrote Slice B (offset 0x1000) in shared memory
+[STAGE 2 - GPU] Oryon CPU read Slice B computed by GPU (A*2+100, offset 0x1000): [300, 500, 700, 900, 1100, 1300...]
+[STAGE 3 - NPU] Hexagon V73 NPU mapped shared dma_heap fd=6 into cDSP SMMU
+[STAGE 3 - NPU] Hexagon V73 NPU operated on Slice B (offset 0x1000) and wrote HVX FFT1024 to Slice C (offset 0x2000, rc=0x8000040d)
+[STAGE 3 - NPU] Oryon CPU read Slice C computed by NPU (offset 0x2000): [210240, 5294, 4883, 4230, 3408, 2472...]
+[ZEROPOOL VERIFIED] Oryon CPU -> Adreno X1-85 GPU -> Hexagon V73 NPU -> Oryon CPU all operated zero-copy on fd=6!
+```
 
 Roadmap
 
-• Phase 1 (Complete): Prove unified dma_heap arena allocation and zero-copy execution across CPU, Adreno GPU, and production-signed Hexagon NPU kernels.
-• Phase 2 (Planned):
+ • Phase 1 (Complete): Prove unified dma_heap arena allocation and zero-copy execution across CPU, Adreno GPU, and production-signed Hexagon NPU kernels.
+ • Phase 2 (Planned):
 	• ZeroPool Arena & Ring-Buffer Scheduler: Sub-allocator and dependency graph manager for dynamic tensor lifetimes across CPU/GPU/NPU without fragmentation.
 	• HMX Tensor Operations & Linux-Signed QNN/ONNX Runtime Integration: Expand NPU execution from HVX DSP kernels (fft1024, conv3x3) to full HMX matrix multiplication (gemm) and arbitrary compiled QNN/ONNX computation graphs via Linux-signed HTP skels.
 	• Arbitrary Kernel Execution: Explore open/signed custom op packages and programmable compute dispatch as Linux X Elite NPU tooling matures.

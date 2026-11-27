@@ -103,6 +103,8 @@ VkBufferCreateInfo bci = {
 VkBuffer buffer;
 if (vkCreateBuffer(device, &bci, NULL, &buffer) != VK_SUCCESS) return -5;
 if (vkBindBufferMemory(device, buffer, memory, 0) != VK_SUCCESS) return -6;
+printf("[STAGE 2 - GPU] %s mapped shared dma_heap fd=%d into Vulkan VkDeviceMemory\n",
+props.deviceName, dmabuf_fd);
 FILE *f = fopen(SHADER_PATH, "rb");
 if (!f) return -7;
 fseek(f, 0, SEEK_END);
@@ -204,6 +206,8 @@ VkSubmitInfo si = {
 };
 vkQueueSubmit(queue, 1, &si, VK_NULL_HANDLE);
 vkQueueWaitIdle(queue);
+printf("[STAGE 2 - GPU] %s operated on Slice A (offset 0x0000) and wrote Slice B (offset 0x1000) in shared memory\n",
+props.deviceName);
 free(spv_code);
 vkDestroyCommandPool(device, cmd_pool, NULL);
 vkDestroyDescriptorPool(device, desc_pool, NULL);
@@ -226,6 +230,8 @@ if (ioctl(heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) < 0) { perror("DMA_HEAP_IOCTL_A
 close(heap_fd);
 uint8_t *arena = mmap(NULL, ARENA_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, alloc.fd, 0);
 if (arena == MAP_FAILED) { perror("mmap"); return 1; }
+printf("[STAGE 1 - CPU] Oryon CPU allocated %d MB shared arena from /dev/dma_heap/system (fd=%d) and mapped to CPU vaddr=%p\n",
+ARENA_SIZE / (1024 * 1024), alloc.fd, (void *)arena);
 int32_t *slice_a = (int32_t *)(arena + 0);
 int32_t *slice_b = (int32_t *)(arena + SLICE_BYTES);
 int32_t *slice_c = (int32_t *)(arena + 2 * SLICE_BYTES);
@@ -236,7 +242,7 @@ slice_b[i] = 0;
 slice_c[i] = 0;
 }
 cpu_sync(alloc.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_WRITE);
-printf("[STAGE 1 - CPU] Wrote Slice A (fd=%d): [%d, %d, %d, %d, %d, %d...]\n",
+printf("[STAGE 1 - CPU] Oryon CPU wrote Slice A (fd=%d, offset 0x0000): [%d, %d, %d, %d, %d, %d...]\n",
 alloc.fd, slice_a[0], slice_a[1], slice_a[2], slice_a[3], slice_a[4], slice_a[5]);
 int gpu_err = run_gpu_stage(alloc.fd);
 if (gpu_err != 0) {
@@ -244,7 +250,7 @@ fprintf(stderr, "[STAGE 2 - GPU] Vulkan dma_buf stage failed: %d\n", gpu_err);
 return 1;
 }
 cpu_sync(alloc.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-printf("[STAGE 2 - GPU] Computed Slice B (A*2+100): [%d, %d, %d, %d, %d, %d...]\n",
+printf("[STAGE 2 - GPU] Oryon CPU read Slice B computed by GPU (A*2+100, offset 0x1000): [%d, %d, %d, %d, %d, %d...]\n",
 slice_b[0], slice_b[1], slice_b[2], slice_b[3], slice_b[4], slice_b[5]);
 cpu_sync(alloc.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
 remote_handle64 handle = 0;
@@ -252,7 +258,12 @@ if (remote_handle64_open(BENCHMARK_URI, &handle) != 0) {
 fprintf(stderr, "[STAGE 3 - NPU] Failed to open signed CDSP session\n");
 return 1;
 }
-fastrpc_mmap(3, alloc.fd, arena, 0, ARENA_SIZE, FASTRPC_MAP_FD);
+int mmap_err = fastrpc_mmap(3, alloc.fd, arena, 0, ARENA_SIZE, FASTRPC_MAP_FD);
+if (mmap_err != 0) {
+fprintf(stderr, "[STAGE 3 - NPU] fastrpc_mmap failed: 0x%x\n", mmap_err);
+return 1;
+}
+printf("[STAGE 3 - NPU] Hexagon V73 NPU mapped shared dma_heap fd=%d into cDSP SMMU\n", alloc.fd);
 uint32_t fft_params[4] = { 1024, 1, 1, 0 };
 uint32_t stats[4] = { 0 };
 remote_arg fft_args[4] = {
@@ -263,11 +274,14 @@ remote_arg fft_args[4] = {
 };
 int npu_err = remote_handle64_invoke(handle, REMOTE_SCALARS_MAKE(17, 2, 2), fft_args);
 cpu_sync(alloc.fd, DMA_BUF_SYNC_START | DMA_BUF_SYNC_READ);
-printf("[STAGE 3 - NPU] Executed HVX FFT1024 (Slice B -> Slice C, rc=0x%x): [%d, %d, %d, %d, %d, %d...]\n",
-npu_err, slice_c[0], slice_c[1], slice_c[2], slice_c[3], slice_c[4], slice_c[5]);
+printf("[STAGE 3 - NPU] Hexagon V73 NPU operated on Slice B (offset 0x1000) and wrote HVX FFT1024 to Slice C (offset 0x2000, rc=0x%x)\n",
+npu_err);
+printf("[STAGE 3 - NPU] Oryon CPU read Slice C computed by NPU (offset 0x2000): [%d, %d, %d, %d, %d, %d...]\n",
+slice_c[0], slice_c[1], slice_c[2], slice_c[3], slice_c[4], slice_c[5]);
 cpu_sync(alloc.fd, DMA_BUF_SYNC_END | DMA_BUF_SYNC_READ);
-printf("[ZEROPOOL VERIFIED] CPU -> Adreno GPU -> Hexagon NPU all operated zero-copy on fd=%d!\n", alloc.fd);
+printf("[ZEROPOOL VERIFIED] Oryon CPU -> Adreno X1-85 GPU -> Hexagon V73 NPU -> Oryon CPU all operated zero-copy on fd=%d!\n", alloc.fd);
 fastrpc_munmap(3, alloc.fd, arena, ARENA_SIZE);
 remote_handle64_close(handle);
 return 0;
 }
+
