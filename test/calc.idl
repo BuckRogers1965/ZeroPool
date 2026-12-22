@@ -1,0 +1,16 @@
+// calc.idl
+// Minimal general-compute interface for an Unsigned PD skel.
+// Run through the Hexagon SDK's qaic compiler to generate the
+// host stub (calc_stub.c/.h) and DSP skeleton (calc_skel.c/.h).
+//
+//   $(HEXAGON_SDK_ROOT)/ipc/fastrpc/qaic/qaic calc.idl
+
+interface calc : remote_handle64 {
+
+    // Row-major square matrix multiply: C = A * B, all N x N.
+    // Pure scalar arithmetic, no HVX, no DMA — safe for Unsigned PD.
+    long matmul(in sequence<double> a,
+                in sequence<double> b,
+                rout sequence<double> c,
+                in int32_t n);
+};

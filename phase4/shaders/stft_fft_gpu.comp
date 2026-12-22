@@ -1,0 +1,111 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Arena {
+    uint data[];
+};
+
+// Same 28-byte push constant layout as stft_postprocess.comp.
+// in_offset_words points at Region B (uint8 packed STFT frames, 256 words per frame).
+layout(push_constant) uniform PushConstants {
+    uint num_frames;
+    uint in_offset_words;
+    uint power_offset_words;
+    uint rgb_offset_words;
+    float db_min;
+    float db_max;
+    float scale_norm;
+} pc;
+
+// One 1024-point frame: 8 KB shared memory
+shared vec2 s_row[1024];
+
+vec3 magma_colormap(float t) {
+    t = clamp(t, 0.0, 1.0);
+    const vec3 c0 = vec3(0.001, 0.000, 0.014);
+    const vec3 c1 = vec3(0.316, 0.071, 0.485);
+    const vec3 c2 = vec3(0.716, 0.215, 0.475);
+    const vec3 c3 = vec3(0.986, 0.535, 0.382);
+    const vec3 c4 = vec3(0.987, 0.991, 0.749);
+
+    if (t < 0.25) {
+        return mix(c0, c1, t * 4.0);
+    } else if (t < 0.50) {
+        return mix(c1, c2, (t - 0.25) * 4.0);
+    } else if (t < 0.75) {
+        return mix(c2, c3, (t - 0.50) * 4.0);
+    } else {
+        return mix(c3, c4, (t - 0.75) * 4.0);
+    }
+}
+
+// Fused in-place GPU spillover STFT: one workgroup per frame.
+// Reads Region B directly, runs a 1024-point forward FFT in shared memory, and
+// writes dB power (Region D) + Magma RGB (Region E) in one pass. Zero copies.
+void main() {
+    uint frame = gl_WorkGroupID.x;
+    if (frame >= pc.num_frames) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint frame_in_base = pc.in_offset_words + frame * 256u;
+
+    // Each thread reads 1 packed uint32 = 4 uint8 samples, bit-reversed into s_row
+    uint w = data[frame_in_base + tid];
+    for (uint j = 0u; j < 4u; j++) {
+        uint idx  = tid * 4u + j;
+        uint byte = (w >> (8u * j)) & 0xFFu;
+        s_row[bitfieldReverse(idx) >> 22u] = vec2(float(byte), 0.0);
+    }
+    barrier();
+
+    // 10-stage in-place radix-2 forward FFT (-2*pi*k/len), 2 butterflies per thread
+    const float TWO_PI = 6.2831853071795864769;
+    for (uint stage = 0u; stage < 10u; stage++) {
+        uint half_len = 1u << stage;
+        uint full_len = half_len << 1u;
+        float angle_step = -TWO_PI / float(full_len);
+
+        for (uint b = 0u; b < 2u; b++) {
+            uint idx   = tid + b * 256u;
+            uint group = idx >> stage;
+            uint k     = idx & (half_len - 1u);
+            uint i0    = group * full_len + k;
+            uint i1    = i0 + half_len;
+
+            float ang = angle_step * float(k);
+            vec2 tw = vec2(cos(ang), sin(ang));
+
+            vec2 a = s_row[i0];
+            vec2 v = s_row[i1];
+            vec2 t = vec2(v.x * tw.x - v.y * tw.y, v.x * tw.y + v.y * tw.x);
+
+            s_row[i0] = a + t;
+            s_row[i1] = a - t;
+        }
+        barrier();
+    }
+
+    // Magnitude / dB / colormap for bins tid and tid+256 (512 bins total)
+    float inv_scale = 1.0 / max(pc.scale_norm, 1e-6);
+    float inv_db_range = 1.0 / max(pc.db_max - pc.db_min, 1e-3);
+    const float LOG10_INV = 8.6858896380650365530; // 20.0 / ln(10.0)
+
+    for (uint k = 0u; k < 2u; k++) {
+        uint bin = tid + k * 256u;
+        float mag = length(s_row[bin]) * inv_scale;
+        float db = LOG10_INV * log(max(mag, 1e-6));
+
+        uint out_idx = frame * 512u + bin;
+        data[pc.power_offset_words + out_idx] = floatBitsToUint(db);
+
+        float norm = clamp((db - pc.db_min) * inv_db_range, 0.0, 1.0);
+        vec3 col = magma_colormap(norm);
+        uint r = uint(clamp(round(col.r * 255.0), 0.0, 255.0));
+        uint g = uint(clamp(round(col.g * 255.0), 0.0, 255.0));
+        uint bb = uint(clamp(round(col.b * 255.0), 0.0, 255.0));
+        data[pc.rgb_offset_words + out_idx] = (r << 16u) | (g << 8u) | bb;
+    }
+}

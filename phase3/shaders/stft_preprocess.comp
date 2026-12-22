@@ -1,0 +1,71 @@
+#version 450
+
+layout(local_size_x = 256) in;
+
+layout(std430, binding = 0) buffer Arena {
+    uint data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_frames;
+    uint in_offset_words;
+    uint out_offset_words;
+} pc;
+
+shared float s_frame[1024];
+shared float s_sum[256];
+shared uint  s_u8[1024];
+
+void main() {
+    uint frame = gl_WorkGroupID.x;
+    if (frame >= pc.num_frames) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    uint frame_in_base  = pc.in_offset_words + frame * 256u;
+    uint frame_out_base = pc.out_offset_words + frame * 256u;
+
+    // Each thread reads 2 uint32 words = 4 signed int16 PCM samples
+    float local_sum = 0.0;
+    for (uint k = 0u; k < 2u; k++) {
+        uint widx = tid + k * 256u;
+        uint w = data[frame_in_base + widx];
+        float v0 = float(bitfieldExtract(int(w), 0, 16));
+        float v1 = float(bitfieldExtract(int(w), 16, 16));
+        s_frame[widx * 2u + 0u] = v0;
+        s_frame[widx * 2u + 1u] = v1;
+        local_sum += (v0 + v1);
+    }
+    s_sum[tid] = local_sum;
+    barrier();
+
+    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_sum[tid] += s_sum[tid + stride];
+        }
+        barrier();
+    }
+
+    float dc_mean = s_sum[0] / 1024.0;
+    barrier();
+
+    const float TWO_PI_OVER_NM1 = 6.2831853071795864769 / 1023.0;
+    for (uint k = 0u; k < 4u; k++) {
+        uint idx = tid + k * 256u;
+        float x_cur  = s_frame[idx] - dc_mean;
+        float x_prev = (idx > 0u) ? (s_frame[idx - 1u] - dc_mean) : 0.0;
+        float pre    = x_cur - 0.97 * x_prev;
+        float hann   = 0.5 * (1.0 - cos(TWO_PI_OVER_NM1 * float(idx)));
+        float scaled = 128.0 + (pre * hann) * (127.0 / 32767.0);
+        s_u8[idx] = uint(clamp(round(scaled), 0.0, 255.0));
+    }
+    barrier();
+
+    uint base = tid * 4u;
+    uint packed = (s_u8[base + 0u] & 0xFFu)
+                | ((s_u8[base + 1u] & 0xFFu) << 8u)
+                | ((s_u8[base + 2u] & 0xFFu) << 16u)
+                | ((s_u8[base + 3u] & 0xFFu) << 24u);
+    data[frame_out_base + tid] = packed;
+}

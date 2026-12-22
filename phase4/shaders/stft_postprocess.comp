@@ -1,0 +1,115 @@
+#version 450
+
+layout(local_size_x = 256, local_size_y = 1) in;
+
+layout(std430, binding = 0) buffer Arena {
+    uint data[];
+};
+
+layout(push_constant) uniform PushConstants {
+    uint num_frames;
+    uint in_offset_words;
+    uint power_offset_words;
+    uint rgb_offset_words;
+    float db_min;
+    float db_max;
+    float scale_norm;
+} pc;
+
+// 4 adjacent columns x 1024 rows = 32 KB shared memory (fits Adreno X1-85 32 KB local mem)
+shared vec2 s_col[4][1024];
+
+vec3 magma_colormap(float t) {
+    t = clamp(t, 0.0, 1.0);
+    const vec3 c0 = vec3(0.001, 0.000, 0.014);
+    const vec3 c1 = vec3(0.316, 0.071, 0.485);
+    const vec3 c2 = vec3(0.716, 0.215, 0.475);
+    const vec3 c3 = vec3(0.986, 0.535, 0.382);
+    const vec3 c4 = vec3(0.987, 0.991, 0.749);
+
+    if (t < 0.25) {
+        return mix(c0, c1, t * 4.0);
+    } else if (t < 0.50) {
+        return mix(c1, c2, (t - 0.25) * 4.0);
+    } else if (t < 0.75) {
+        return mix(c2, c3, (t - 0.50) * 4.0);
+    } else {
+        return mix(c3, c4, (t - 0.75) * 4.0);
+    }
+}
+
+void main() {
+    uint bin_base = gl_WorkGroupID.x * 4u;
+    if (bin_base >= 512u) {
+        return;
+    }
+
+    uint tid = gl_LocalInvocationID.x;
+    // Coalesced load: threads 0..3 read bin_base+0..3 of row r, threads 4..7 read row r+1, etc.
+    uint lane_bin = tid & 3u;
+    uint lane_row = tid >> 2u; // 0..63
+    uint bin = bin_base + lane_bin;
+
+    for (uint k = 0u; k < 16u; k++) {
+        uint u = lane_row + k * 64u;
+        uint row_base = pc.in_offset_words + u * 2048u;
+        float re = float(int(data[row_base + bin]));
+        float im = float(int(data[row_base + 1024u + bin]));
+        uint rev = bitfieldReverse(u) >> 22u;
+        s_col[lane_bin][rev] = vec2(re, im);
+    }
+    barrier();
+
+    // 10-stage in-place radix-2 inverse FFT (+2*pi*k/len) for all 4 columns in parallel
+    // Each thread handles 8 butterflies of its assigned column (lane_bin)
+    const float TWO_PI = 6.2831853071795864769;
+    for (uint stage = 0u; stage < 10u; stage++) {
+        uint half_len = 1u << stage;
+        uint full_len = half_len << 1u;
+        float angle_step = TWO_PI / float(full_len);
+
+        for (uint b = 0u; b < 8u; b++) {
+            uint idx   = lane_row + b * 64u;
+            uint group = idx >> stage;
+            uint k     = idx & (half_len - 1u);
+            uint i0    = group * full_len + k;
+            uint i1    = i0 + half_len;
+
+            float ang = angle_step * float(k);
+            vec2 w = vec2(cos(ang), sin(ang));
+
+            vec2 a = s_col[lane_bin][i0];
+            vec2 v = s_col[lane_bin][i1];
+            vec2 t = vec2(v.x * w.x - v.y * w.y, v.x * w.y + v.y * w.x);
+
+            s_col[lane_bin][i0] = a + t;
+            s_col[lane_bin][i1] = a - t;
+        }
+        barrier();
+    }
+
+    // Coalesced store: threads 0..3 write bin_base+0..3 of frame f
+    float inv_scale = 1.0 / (1024.0 * max(pc.scale_norm, 1e-6));
+    float inv_db_range = 1.0 / max(pc.db_max - pc.db_min, 1e-3);
+    const float LOG10_INV = 8.6858896380650365530; // 20.0 / ln(10.0)
+
+    for (uint k = 0u; k < 16u; k++) {
+        uint frame = lane_row + k * 64u;
+        if (frame >= pc.num_frames) {
+            break;
+        }
+        vec2 c = s_col[lane_bin][frame];
+        float mag = length(c) * inv_scale;
+        float db = LOG10_INV * log(max(mag, 1e-6));
+
+        uint out_idx = frame * 512u + bin;
+        data[pc.power_offset_words + out_idx] = floatBitsToUint(db);
+
+        float norm = clamp((db - pc.db_min) * inv_db_range, 0.0, 1.0);
+        vec3 col = magma_colormap(norm);
+        uint r = uint(clamp(round(col.r * 255.0), 0.0, 255.0));
+        uint g = uint(clamp(round(col.g * 255.0), 0.0, 255.0));
+        uint b = uint(clamp(round(col.b * 255.0), 0.0, 255.0));
+        data[pc.rgb_offset_words + out_idx] = (r << 16u) | (g << 8u) | b;
+    }
+}
