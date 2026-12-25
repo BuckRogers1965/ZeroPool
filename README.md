@@ -53,6 +53,8 @@ Replaces the fixed single-lane pipeline with a **multi-lane, work-stealing, adap
 ```text
 ZeroPool/
 ├── AGENTS.md                           # AI agent instructions pointing to ZeroPool skills
+├── docs/
+│   └── UNIFIED_CROSS_CORE_API.md       # Long-term goal: unified cross-core API, build targets & task grader
 ├── README.md                           # Project overview, architecture, and verified results
 ├── skills/
 │   └── zeropool-programming/
@@ -105,5 +107,6 @@ cd proof_of_concept2
 - **Phase 3 (Complete):** Persistent multi-pool zero-copy STFT spectrogram & transient-detection assembly line (`2.61×` speedup over CPU-only).
 - **Phase 4 (Complete):** Multi-lane Hexagon NPU + async Vulkan GPU, fused GPU spillover STFT, cross-core work-stealing scheduler, dynamic lane wake/park, and adaptive `--auto-batch` (`2.71×` peak throughput, `~11 ms` steady p50 latency).
 - **Next (Planned):**
+  - **Unified Cross-Core API (Long-Term Goal):** One shared memory pool and one execution API across CPU, GPU, and NPU where cores are treated as capability profiles and compiler targets, with runtime task grading for optimal core selection. See [`docs/UNIFIED_CROSS_CORE_API.md`](docs/UNIFIED_CROSS_CORE_API.md) for the full buffer, build-target, and task-grading specification.
   - Live streaming I/O (PipeWire/ALSA microphone capture or video frames directly into `Region A` with sub-5 ms end-to-end latency).
   - HMX tensor operations & Linux-signed QNN/ONNX Runtime graph execution over ZeroPool DMA-BUF pools.
